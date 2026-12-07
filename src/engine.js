@@ -106,7 +106,7 @@
     }
     const core = root.MineruSyncCore || (typeof require === 'function' ? require('./core.js') : null);
     if (!core || typeof core.render !== 'function') throw new Error('Markdown core is unavailable');
-    const result = {dryRun: !!dryRun, counts: {created: 0, updated: 0, unchanged: 0, conflicts: 0, missing: 0, failed: 0, imagesCopied: 0, restored: 0}, items: [], warnings: []};
+    const result = {dryRun: !!dryRun, counts: {created: 0, updated: 0, unchanged: 0, preserved: 0, conflicts: 0, missing: 0, failed: 0, imagesCopied: 0, restored: 0}, items: [], warnings: []};
     const target = async path => {
       relativePath(path, 'destination');
       const absolute = io.join(vaultPath, ...path.split('/'));
@@ -168,8 +168,9 @@
         const manifest = manifestText === null ? null : JSON.parse(manifestText);
         const sourceMetadata = sourceText === null ? null : JSON.parse(sourceText);
         const noteDirectory = notePath.split('/').slice(0, -1).join('/');
-        const rendered = core.render({markdown, manifest, sourceFilename: sourceMetadata?.sourceFilename, attachmentFilename: attachment.filename,
-          metadata: attachment.metadata || {}, imagePrefix: relativeBetween(noteDirectory, assetRoot), restoreImages});
+        const rendered = core.render({markdown, manifest, sourceMetadata, attachmentFilename: attachment.filename,
+          metadata: {...attachment.metadata, attachmentItemID: Number(attachment.id), attachmentKey: attachment.key},
+          imagePrefix: relativeBetween(noteDirectory, assetRoot), restoreImages});
         if (!rendered || typeof rendered.text !== 'string' || !Array.isArray(rendered.imagePaths)) throw new Error('Markdown core returned an invalid rendering');
         const warnings = Array.isArray(rendered.warnings) ? rendered.warnings : [];
         item.warnings = warnings;
@@ -177,6 +178,18 @@
         item.references = rendered.referenceCount || 0;
         item.images = rendered.imagePaths.length;
         item.restored = rendered.restoredCount || 0;
+        const previousText = await io.exists(absoluteNote) ? await io.readText(absoluteNote) : null;
+        const noteChanged = previousText !== rendered.text;
+        if (oldEntry && previousText !== null && noteChanged && rendered.incompleteFigureRestoration) {
+          const baselinePath = await target(oldEntry.baselinePath);
+          const baseline = await io.exists(baselinePath) ? await io.readText(baselinePath) : null;
+          if (baseline === null || core.dropsImageReferences(baseline, rendered.text)) {
+            item.status = 'preserved';
+            item.message = 'Kept the existing note and images because the cache cannot reliably restore all of its image references';
+            await progress(item);
+            continue;
+          }
+        }
         const images = [];
         // Read every referenced source before touching any destination.
         for (const sourcePath of new Set(rendered.imagePaths)) {
@@ -202,8 +215,6 @@
           }
           images.push({sourcePath, absoluteSource, imageBytes, path, absoluteTarget, previous, changed, owned});
         }
-        const previousText = await io.exists(absoluteNote) ? await io.readText(absoluteNote) : null;
-        const noteChanged = previousText !== rendered.text;
         if (previousText !== null && noteChanged) {
           if (!oldEntry) throw failure(`An unowned Markdown file already exists: ${notePath}`, 'CONFLICT');
           if (mode === 'protect') {

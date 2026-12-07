@@ -304,7 +304,7 @@ test('real Markdown core integrates relative links, metadata, and manifest resto
   } finally { globalThis.MineruSyncCore = stub; }
 });
 
-test('real Markdown core syncs an uncertain manifest and case-only filename difference', async t => {
+test('real Markdown core syncs an uncertain manifest and a verified filename change', async t => {
   const f = await fixture(t);
   const stub = globalThis.MineruSyncCore;
   globalThis.MineruSyncCore = require('../src/core.js');
@@ -313,7 +313,10 @@ test('real Markdown core syncs an uncertain manifest and case-only filename diff
   const cache = path.join(f.cacheRoot, '10');
   const original = '# Paper\n\n![Figure](images/figure.png)\n\nUnlocated figure caption.\n\nConclusion.\n';
   await fs.writeFile(path.join(cache, 'full.md'), original);
-  await fs.writeFile(path.join(cache, '_llm_source.json'), JSON.stringify({sourceFilename: 'example paper.PDF'}));
+  await fs.writeFile(path.join(cache, '_llm_source.json'), JSON.stringify({
+    kind: 'llm-for-zotero/mineru-cache-source', version: 2, sourceFilename: 'Old paper name.pdf',
+    attachmentId: f.attachment.id, attachmentKey: f.attachment.key
+  }));
   await fs.writeFile(path.join(cache, 'manifest.json'), JSON.stringify({
     totalChars: original.length,
     figureBlocks: [{imagePaths: ['images/unlocated.png'], confidence: 'low', ambiguous: true}]
@@ -332,7 +335,7 @@ test('real Markdown core syncs an uncertain manifest and case-only filename diff
   assert.equal(first.counts.imagesCopied, 1);
   assert.match(first.items[0].warnings.join('\n'), /Skipped MinerU figure restoration/);
   const text = await fs.readFile(f.note, 'utf8');
-  assert.match(text, /source_file: "example paper\.PDF"/);
+  assert.match(text, /source_file: "Old paper name\.pdf"/);
   assert.ok(text.endsWith(original.replace('images/figure.png', '../assets/1-ABCDEFGH/images/figure.png')));
   assert.deepEqual(Array.from(await fs.readFile(f.asset)), [1, 2, 3, 4]);
   assert.equal(await f.io.exists(path.join(path.dirname(f.asset), 'unlocated.png')), false);
@@ -341,4 +344,36 @@ test('real Markdown core syncs an uncertain manifest and case-only filename diff
   assert.equal((await sync(f.options)).counts.unchanged, 1);
   assert.equal(f.calls.writes, writeCount);
   assert.deepEqual(await filesUnder(f.cacheRoot), before);
+});
+
+test('incomplete figure recovery preserves a richer managed note until the cache is usable', async t => {
+  const f = await fixture(t);
+  const stub = globalThis.MineruSyncCore;
+  globalThis.MineruSyncCore = require('../src/core.js');
+  t.after(() => { globalThis.MineruSyncCore = stub; });
+
+  const cache = path.join(f.cacheRoot, '10');
+  const markdownPath = path.join(cache, 'full.md');
+  const manifestPath = path.join(cache, 'manifest.json');
+  await fs.writeFile(markdownPath, 'Original.\n\n![](images/figure.png)\n');
+  assert.equal((await sync(f.options)).counts.created, 1);
+  const before = await filesUnder(f.vaultPath);
+  const writesBefore = f.calls.writes;
+
+  const changed = 'Revised text.\n';
+  await fs.writeFile(markdownPath, changed);
+  await fs.writeFile(manifestPath, JSON.stringify({totalChars: changed.length,
+    figureBlocks: [{imagePaths: ['images/figure.png'], confidence: 'high', markdownStart: 200, markdownEnd: 220}]}));
+  for (const dryRun of [true, false]) {
+    const result = await sync({...f.options, dryRun});
+    assert.equal(result.counts.preserved, 1);
+    assert.equal(result.counts.failed, 0);
+    assert.match(result.items[0].message, /Kept the existing note and images/);
+  }
+  assert.equal(f.calls.writes, writesBefore);
+  assert.deepEqual(await filesUnder(f.vaultPath), before);
+
+  await fs.writeFile(markdownPath, changed + '\n![](images/figure.png)\n');
+  assert.equal((await sync(f.options)).counts.updated, 1);
+  assert.match(await fs.readFile(f.note, 'utf8'), /Revised text/);
 });

@@ -2,6 +2,8 @@
 (function (root) {
   "use strict";
 
+  const syncFrontmatter = /^---\nmineru_sync: 1\n[\s\S]*?\n---\n\n/;
+
   function fail(message) { throw new Error(message); }
 
   function safeRelativePath(value) {
@@ -215,10 +217,10 @@
       const leading = before && !before.endsWith("\n\n") ? "\n" : "";
       text = before + leading + "![](" + encodePath(path) + ")\n\n" + text.slice(offset);
     }
-    return { text, restoredCount: insertions.length, needsMarkerSpacing: false };
+    return { text, restoredCount: insertions.length, restoredPaths: new Set(insertions.map(({ path }) => path)), needsMarkerSpacing: false };
   }
 
-  function restoreManifest(text, manifest, references, prefix, restoreImages, warnings, filenameCaseChanged) {
+  function restoreManifest(text, manifest, references, prefix, restoreImages, warnings, filenameCaseChanged, filenameChanged) {
     if (!manifest) return { text, restoredCount: 0, needsMarkerSpacing: false };
     if (typeof manifest !== "object" || Array.isArray(manifest)) fail("Invalid MinerU manifest");
     const existing = new Set(references.map(ref => imagePath(ref.value, prefix, [])).filter(Boolean));
@@ -250,7 +252,8 @@
         : { text: original, restoredCount: 0, needsMarkerSpacing: false };
       warnings.push("Skipped MinerU figure restoration from offsets because " + reason + ". " +
         "Restored " + result.restoredCount + " image references from unique captions.");
-      return result;
+      const incomplete = missing.some(block => block.imagePaths.some(path => !existing.has(path) && !result.restoredPaths?.has(path)));
+      return { ...result, incomplete };
     }
     if (missing.some(block => !reliableFigureBlock(block))) {
       // Offsets refer to the pre-strip Markdown, including preceding markers and
@@ -258,6 +261,7 @@
       return restoreWithoutOffsets("at least one missing block is ambiguous, low-confidence, or unclassified");
     }
     if (!restoreImages) fail("Manifest images are missing and automatic restoration is disabled");
+    if (filenameChanged) return restoreWithoutOffsets("the attachment filename changed since the cache was recorded");
     if (existing.size) fail("Markdown contains only some manifest images; refusing ambiguous partial restoration");
     const codepoints = Array.from(text).length;
     let mode;
@@ -281,7 +285,7 @@
         const gap = block.markdownStart - count(text);
         // MinerU can trim trailing line breaks while retaining pre-trim offsets.
         // Match the existing resolver's bounded whitespace-only repair.
-        if (gap > 64) fail("Manifest insertion offset exceeds progressively restored Markdown length by more than 64 characters");
+        if (gap > 64) return restoreWithoutOffsets("a figure offset exceeds the progressively restored Markdown length by more than 64 characters");
         text += "\n".repeat(gap);
         offsetWarnings.push("Padded " + gap + " trailing line breaks to match a MinerU figure offset");
       }
@@ -296,7 +300,9 @@
           /[\p{L}\p{N}]{2}/u.test(text.slice(offset - 1, offset + 1))) {
         return restoreWithoutOffsets("an offset in the case-renamed cache falls inside a word");
       }
-      if (protectedRanges(text).some(([start, end]) => start < offset && offset < end)) fail("Manifest would insert an image inside a code block");
+      if (protectedRanges(text).some(([start, end]) => start < offset && offset < end)) {
+        return restoreWithoutOffsets("a figure offset falls inside protected Markdown");
+      }
       const marker = block.imagePaths.map(path => "![](" + path + ")").join("\n\n");
       text = text.slice(0, offset) + marker + text.slice(offset);
       restoredCount += block.imagePaths.length;
@@ -328,19 +334,25 @@
     return "---\n" + Object.entries(fields).map(([key, value]) => key + ": " + JSON.stringify(value)).join("\n") + "\n---\n\n";
   }
 
-  function render({ markdown, manifest = null, sourceFilename = "", attachmentFilename = "", metadata = {}, imagePrefix, restoreImages = true }) {
+  function render({ markdown, manifest = null, sourceMetadata = null, sourceFilename = sourceMetadata?.sourceFilename || "",
+    attachmentFilename = "", metadata = {}, imagePrefix, restoreImages = true }) {
     if (typeof markdown !== "string") fail("markdown must be a string");
     const sourceName = sourceFilename ? sourceFilename.normalize("NFC") : "";
     const attachmentName = attachmentFilename ? attachmentFilename.normalize("NFC") : "";
-    const filenameCaseChanged = !!(sourceName && attachmentName && sourceName !== attachmentName);
-    if (filenameCaseChanged && sourceName.toLowerCase() !== attachmentName.toLowerCase()) {
+    const namesDiffer = !!(sourceName && attachmentName && sourceName !== attachmentName);
+    const filenameChanged = namesDiffer && sourceName.toLowerCase() !== attachmentName.toLowerCase();
+    if (filenameChanged && !(sourceMetadata?.kind === "llm-for-zotero/mineru-cache-source" &&
+        sourceMetadata.version === 2 && sourceMetadata.sourceFilename === sourceFilename &&
+        Number.isSafeInteger(metadata.attachmentItemID) && sourceMetadata.attachmentId === metadata.attachmentItemID &&
+        metadata.attachmentKey && sourceMetadata.attachmentKey === metadata.attachmentKey)) {
       fail("MinerU source filename does not match the selected PDF attachment");
     }
     const prefix = prefixPath(imagePrefix);
     const warnings = [];
-    let body = markdown.replace(/^---\nmineru_sync: 1\n[\s\S]*?\n---\n\n/, "");
+    if (filenameChanged) warnings.push("MinerU cache filename differs from the PDF filename; verified Zotero attachment ID and key");
+    let body = markdown.replace(syncFrontmatter, "");
     const initial = scanImages(body);
-    const restored = restoreManifest(body, manifest, initial, prefix, restoreImages, warnings, filenameCaseChanged);
+    const restored = restoreManifest(body, manifest, initial, prefix, restoreImages, warnings, namesDiffer, filenameChanged);
     body = restored.text;
     let refs = scanImages(body);
     // Recovered markers must occupy Markdown blocks, but only do this after all
@@ -364,10 +376,18 @@
       edits.set(ref.start, { ...ref, replacement: encodePath((prefix === "." ? "" : prefix + "/") + path) });
     }
     for (const edit of Array.from(edits.values()).sort((a, b) => b.start - a.start)) body = body.slice(0, edit.start) + edit.replacement + body.slice(edit.end);
-    return { text: frontmatter(metadata, sourceFilename || attachmentFilename) + body, imagePaths: Array.from(paths).sort(), referenceCount, restoredCount: restored.restoredCount, warnings: Array.from(new Set(warnings)) };
+    return { text: frontmatter(metadata, sourceFilename || attachmentFilename) + body, imagePaths: Array.from(paths).sort(),
+      referenceCount, restoredCount: restored.restoredCount, incompleteFigureRestoration: restored.incomplete === true,
+      warnings: Array.from(new Set(warnings)) };
   }
 
-  const api = { render, safeRelativePath, safeFilename };
+  function dropsImageReferences(previous, next) {
+    const destinations = new Set(scanImages(next.replace(syncFrontmatter, "")).map(({ value }) => value));
+    return scanImages(previous.replace(syncFrontmatter, ""))
+      .some(({ value }) => !/^(?:https?:\/\/|data:image\/)/i.test(value) && !destinations.has(value));
+  }
+
+  const api = { render, dropsImageReferences, safeRelativePath, safeFilename };
   root.MineruSyncCore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

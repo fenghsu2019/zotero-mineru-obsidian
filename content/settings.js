@@ -152,7 +152,8 @@ async function init(root) {
     if (!report) { status("还没有运行报告。"); return; }
     if (!report.counts) { status("运行失败"); $("report").textContent = JSON.stringify(report, null, 2); return; }
     const c = report.counts;
-    status(`${report.dryRun ? "预览完成（未写入）" : "同步检查结束"} · 新增 ${c.created} · 更新 ${c.updated} · 缺文件 ${c.missing} · 冲突 ${c.conflicts} · 失败 ${c.failed}`);
+    const preserved = c.preserved ? ` · 保留旧版 ${c.preserved}` : "";
+    status(`${report.dryRun ? "预览完成（未写入）" : "同步检查结束"} · 新增 ${c.created} · 更新 ${c.updated}${preserved} · 缺文件 ${c.missing} · 冲突 ${c.conflicts} · 失败 ${c.failed}`);
     const coverage = report.coverage;
     const lines = coverage ? [`扫描 ${coverage.collections} 个 collection，${coverage.parentItems} 篇文献，${coverage.pdfAttachments} 个 PDF 附件；${coverage.itemsWithoutPDF} 篇未附 PDF。`] : [];
     for (const item of report.items || []) if (item.status !== "unchanged") {

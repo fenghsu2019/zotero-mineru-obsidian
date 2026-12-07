@@ -76,7 +76,7 @@ async function main() {
   const metadata = {title: `Smoke test: ${filename || attachmentID}`, authors: [], libraryID, attachmentItemID: attachmentID,
     attachmentKey, collections: ['Local smoke test']};
   const identity = `${libraryID}-${attachmentKey}`;
-  const renderArgs = {markdown, manifest, sourceFilename: cacheMetadata.sourceFilename || '', attachmentFilename: filename,
+  const renderArgs = {markdown, manifest, sourceMetadata: cacheMetadata, attachmentFilename: filename,
     metadata, imagePrefix: `../assets/${identity}`, restoreImages: true};
   const expected = core.render(renderArgs);
   for (const imagePath of expected.imagePaths) await readSource(imagePath);

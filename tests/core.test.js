@@ -147,12 +147,38 @@ test("restoration rejects stale, unsafe and unsupported manifests", () => {
   const manifests = [
     { totalChars: 100, figureBlocks: [block(0, "images/a.png")] },
     { totalChars: source.length, figureBlocks: [block(0, "images/../a.png")] },
-    { totalChars: source.length, figureBlocks: [block(500, "images/a.png")] },
     { totalChars: source.length, figureBlocks: [block(0, "images/a.png"), block(0, "images/b.png")] },
     { totalChars: source.length, allFigures: ["images/a.png"] }
   ];
   for (const manifest of manifests) assert.throws(() => render(source, { manifest }));
   assert.throws(() => render(source, { manifest: { totalChars: source.length, figureBlocks: [block(0, "images/a.png")] }, restoreImages: false }), /disabled/);
+});
+
+test("unusable offsets discard partial insertions and fall back to unique captions", () => {
+  const caption = "Fig. 2. Location of the sensors.";
+  const source = ["Introduction.", "```text", "Protected text.", "```", caption, "Conclusion."].join("\n\n");
+  const firstPath = "images/first.png";
+  const markerLength = ("![](" + firstPath + ")").length;
+  const offsets = [source.length + markerLength + 65, source.indexOf("Protected") + markerLength];
+  for (const offset of offsets) {
+    const result = render(source, { manifest: { totalChars: source.length, figureBlocks: [
+      block(0, firstPath), block(offset, "images/second.png", { captionHints: [caption] })
+    ] } });
+    assert.equal(body(result.text), source.replace(caption, "![](assets/ABC123/images/second.png)\n\n" + caption));
+    assert.deepEqual(result.imagePaths, ["images/second.png"]);
+    assert.equal(result.restoredCount, 1);
+    assert.match(result.warnings.join("\n"), /Skipped MinerU figure restoration/);
+  }
+});
+
+test("out-of-range offsets without a caption preserve the Markdown without a figure", () => {
+  const source = "Introduction and conclusion.";
+  const result = render(source, { manifest: {
+    totalChars: source.length, figureBlocks: [block(500, "images/a.png")]
+  } });
+  assert.equal(body(result.text), source);
+  assert.equal(result.restoredCount, 0);
+  assert.match(result.warnings.join("\n"), /offset exceeds/);
 });
 
 test("uncertain missing figure blocks preserve the full Markdown with a warning", () => {
@@ -242,4 +268,22 @@ test("a newly accepted case-renamed cache cannot insert figures within a word", 
 
 test("attachment source filename mismatch fails before export", () => {
   assert.throws(() => render("Text", { sourceFilename: "another.pdf" }), /filename does not match/);
+});
+
+test("a changed filename is accepted only with matching Zotero attachment provenance", () => {
+  const sourceMetadata = {
+    kind: "llm-for-zotero/mineru-cache-source", version: 2, sourceFilename: "Old name.pdf",
+    attachmentId: 60, attachmentKey: "ABC123"
+  };
+  const caption = "Figure 1. Study area.";
+  const source = "Opening paragraph.\n\n" + caption;
+  const manifest = { totalChars: source.length, figureBlocks: [block(0, "images/a.png", { captionHints: [caption] })] };
+  const result = core.render({ ...defaults, markdown: source, sourceMetadata, manifest, sourceFilename: undefined });
+  assert.equal(body(result.text), source.replace(caption, "![](assets/ABC123/images/a.png)\n\n" + caption));
+  assert.match(result.text, /source_file: "Old name\.pdf"/);
+  assert.match(result.warnings.join("\n"), /verified Zotero attachment ID and key/);
+  for (const mismatch of [{ attachmentId: 61 }, { attachmentKey: "OTHER" }, { attachmentKey: undefined }, { version: 1 }]) {
+    assert.throws(() => core.render({ ...defaults, markdown: source, sourceFilename: undefined,
+      sourceMetadata: { ...sourceMetadata, ...mismatch } }), /filename does not match/);
+  }
 });
